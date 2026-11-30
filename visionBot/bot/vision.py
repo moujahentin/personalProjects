@@ -82,7 +82,7 @@ class TemplateMatcher:
         self._cache[rel_path] = img
         return img
 
-    def find_best(self, tmpl: TemplateDef, region_override: Optional[Rect] = None) -> Optional[Dict[str, Any]]:
+    def find_best(self, tmpl: TemplateDef, region_override: Optional[Rect] = None, *, debug: bool = False) -> Optional[Dict[str, Any]]:
         if cv2 is None or np is None:
             raise VisionError("OpenCV/NumPy missing.")
 
@@ -127,8 +127,20 @@ class TemplateMatcher:
                 best = {"x": x, "y": y, "w": w, "h": h, "score": float(max_val), "scale": float(scale)}
 
         if best is None:
+            if debug:
+                self.logger(
+                    f"Vision miss: {tmpl.name} | no valid scale"
+                )
             return None
+
         if best["score"] < tmpl.threshold:
+            if debug:
+                self.logger(
+                    f"Vision miss: {tmpl.name} | "
+                    f"score={best['score']:.3f} | "
+                    f"threshold={tmpl.threshold:.3f} | "
+                    f"scale={best['scale']:.2f}"
+                )
             return None
 
         rx = region.x if region else 0

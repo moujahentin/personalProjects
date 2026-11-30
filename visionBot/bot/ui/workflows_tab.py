@@ -72,11 +72,35 @@ class WorkflowsTab:
 
     def refresh(self):
         p = self.get_project()
+        selected = self.lb.curselection()
+        old_ids = getattr(self, "_visible_parent_ids", [])
+        selected_id = (
+            old_ids[selected[0]]
+            if selected and selected[0] < len(old_ids)
+            else None
+        )
+        scroll = self.lb.yview()
         self.lb.delete(0, tk.END)
         for wf in p.workflows:
             flag = "✅" if wf.enabled else "⬜"
             self.lb.insert(tk.END, f"{flag} {wf.name} @ {wf.daily_time}")
         self.step_editor.refresh_templates()
+
+        self._visible_parent_ids = [item.id for item in p.workflows]
+
+        if selected_id is not None and selected_id in self._visible_parent_ids:
+            index = self._visible_parent_ids.index(selected_id)
+            self.lb.selection_set(index)
+            self.lb.activate(index)
+
+        if scroll:
+            self.lb.yview_moveto(scroll[0])
+
+        if not self.lb.curselection():
+            self.steps_lb.delete(0, tk.END)
+            self._visible_step_ids = []
+            self._on_select_step()
+
 
     def _selected_workflow(self) -> Optional[WorkflowDef]:
         p = self.get_project()
@@ -97,6 +121,8 @@ class WorkflowsTab:
         self.v_sched.set(wf.schedule_enabled)
         self.v_time.set(wf.daily_time)
         self.v_maxdur.set(wf.max_duration_s)
+        self.steps_lb.selection_clear(0, tk.END)
+        self._visible_step_ids = []
         self._refresh_steps()
 
     def _add_workflow(self):
@@ -138,13 +164,36 @@ class WorkflowsTab:
     # steps
     def _refresh_steps(self):
         wf = self._selected_workflow()
+        selected = self.steps_lb.curselection()
+        old_ids = getattr(self, "_visible_step_ids", [])
+        selected_id = (
+            old_ids[selected[0]]
+            if selected and selected[0] < len(old_ids)
+            else None
+        )
+        scroll = self.steps_lb.yview()
         self.steps_lb.delete(0, tk.END)
         if not wf:
+            self._visible_step_ids = []
+            self._on_select_step()
             return
         for a in wf.steps:
             flag = "✅" if a.enabled else "⬜"
             self.steps_lb.insert(tk.END, f"{flag} {a.type} (on_fail={a.on_fail})")
         self.step_editor.refresh_templates()
+
+        owner = self._selected_workflow()
+        self._visible_step_ids = [a.id for a in owner.steps] if owner else []
+
+        if selected_id is not None and selected_id in self._visible_step_ids:
+            index = self._visible_step_ids.index(selected_id)
+            self.steps_lb.selection_set(index)
+            self.steps_lb.activate(index)
+
+        if scroll:
+            self.steps_lb.yview_moveto(scroll[0])
+        self._on_select_step()
+
 
     def _selected_step(self) -> Optional[ActionDef]:
         wf = self._selected_workflow()
@@ -202,7 +251,11 @@ class WorkflowsTab:
             return
         wf.steps[i], wf.steps[j] = wf.steps[j], wf.steps[i]
         self._refresh_steps()
+        self.steps_lb.selection_clear(0, tk.END)
         self.steps_lb.selection_set(j)
+        self.steps_lb.activate(j)
+        self.steps_lb.see(j)
+        self._on_select_step()
         self.on_changed()
 
     def _dup_step(self):

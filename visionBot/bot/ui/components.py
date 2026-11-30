@@ -41,7 +41,7 @@ class StepEditor(ttk.LabelFrame):
         self.cb_template = ttk.Combobox(self, textvariable=self.v_template, values=[], state="readonly", width=28)
         self.cb_template.grid(row=1, column=1, columnspan=2, sticky="w", pady=(8, 0), padx=(6, 0))
 
-        ttk.Label(self, text="Timeout(s)").grid(row=2, column=0, sticky="w", pady=(8, 0))
+        ttk.Label(self, text="Timeout(s, 0=∞ for wait)").grid(row=2, column=0, sticky="w", pady=(8, 0))
         ttk.Entry(self, textvariable=self.v_timeout, width=10).grid(row=2, column=1, sticky="w", pady=(8, 0), padx=(6, 0))
         ttk.Label(self, text="Retries").grid(row=2, column=2, sticky="w", pady=(8, 0), padx=(10, 0))
         ttk.Entry(self, textvariable=self.v_retries, width=6).grid(row=2, column=3, sticky="w", pady=(8, 0))

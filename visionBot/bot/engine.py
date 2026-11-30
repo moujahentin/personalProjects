@@ -37,6 +37,9 @@ class Engine:
 
         self._watcher_last_fire: Dict[str, float] = {}
         self._watcher_attempts: Dict[str, int] = {}
+        self._watchers_pending = set()
+        self._watchers_guard = threading.Lock()
+        self._handling_watcher = False
 
     def _emit(self, etype: str, msg: str, **data):
         self.event_q.put(EngineEvent(type=etype, message=msg, data=data))
@@ -47,12 +50,36 @@ class Engine:
     def start(self):
         if pyautogui is None:
             raise RuntimeError("Missing pyautogui. Install: pyautogui")
-        if self._engine_thread and self._engine_thread.is_alive():
+
+        threads = (self._engine_thread, self._watcher_thread)
+
+        if any(t is not None and t.is_alive() for t in threads):
+            self._emit("WARN", "Engine already running or stopping.")
             return
+
+        with self._watchers_guard:
+            self._watchers_pending.clear()
+            self._watcher_attempts.clear()
+            self._watcher_last_fire.clear()
+
+        self._interrupt_q = queue.Queue()
+        self._handling_watcher = False
+
         self._stop.clear()
         self._pause.clear()
-        self._engine_thread = threading.Thread(target=self._engine_loop, daemon=True)
-        self._watcher_thread = threading.Thread(target=self._watcher_loop, daemon=True)
+
+        self._engine_thread = threading.Thread(
+            target=self._engine_loop,
+            name="VisionBot-Runner",
+            daemon=True,
+        )
+
+        self._watcher_thread = threading.Thread(
+            target=self._watcher_loop,
+            name="VisionBot-Watchers",
+            daemon=True,
+        )
+
         self._engine_thread.start()
         self._watcher_thread.start()
         self._emit("STATUS", "Engine started")
@@ -71,7 +98,23 @@ class Engine:
         self._emit("STATUS", "Running")
 
     def is_running(self) -> bool:
-        return self._engine_thread is not None and self._engine_thread.is_alive()
+        return any(
+            t is not None and t.is_alive()
+            for t in (self._engine_thread, self._watcher_thread)
+        )
+
+    def wait_stopped(self, timeout: float = 5.0) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout)
+
+        for thread in (self._engine_thread, self._watcher_thread):
+            if thread is None or thread is threading.current_thread():
+                continue
+
+            if thread.is_alive():
+                remaining = max(0.0, deadline - time.monotonic())
+                thread.join(timeout=remaining)
+
+        return not self.is_running()
 
     # ---------------- Watchers ----------------
     def _watcher_loop(self):
@@ -88,6 +131,10 @@ class Engine:
                         break
                     if not w.enabled or not w.template_id:
                         continue
+
+                    with self._watchers_guard:
+                        if w.id in self._watchers_pending:
+                            continue
 
                     now = time.time()
                     last = self._watcher_last_fire.get(w.id, 0.0)
@@ -108,6 +155,11 @@ class Engine:
                             "template_id": tmpl.id,
                             "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                         }
+                        with self._watchers_guard:
+                            if w.id in self._watchers_pending:
+                                continue
+                            self._watchers_pending.add(w.id)
+
                         self._interrupt_q.put(intr)
                         self._watcher_last_fire[w.id] = now
                         self._emit("INTERRUPT", f"Watcher detected: {w.name}", watcher_id=w.id, popup_type=w.popup_type, score=hit["score"])
@@ -164,7 +216,10 @@ class Engine:
             return wf
         return None
 
-    def _handle_interrupts(self, hard_only: bool, budget: int = 2):
+    def _handle_interrupts(self, hard_only: bool, budget: int = 2, *, simple_only: bool = False):
+        if self._handling_watcher and not simple_only:
+            return
+
         processed = 0
         items: List[Dict[str, Any]] = []
         try:
@@ -191,7 +246,21 @@ class Engine:
                 keep.append(intr)
                 continue
 
-            ok = self._run_watcher_handler(intr)
+            if simple_only:
+                watcher = self._get_watcher_by_id(intr["watcher_id"])
+                if watcher is not None and watcher.handler_steps:
+                    keep.append(intr)
+                    continue
+
+            previous_state = self._handling_watcher
+            self._handling_watcher = True
+            try:
+                ok = self._run_watcher_handler(intr)
+            finally:
+                self._handling_watcher = previous_state
+                with self._watchers_guard:
+                    self._watchers_pending.discard(intr["watcher_id"])
+
             processed += 1
 
             if not ok:
@@ -221,15 +290,42 @@ class Engine:
             self._emit("STATUS", f"Handling popup: {w.name}", watcher_id=w.id, popup_type=w.popup_type)
 
             # Default behavior: first click the detected location (fast + stable)
-            hit = intr.get("hit")
-            if not hit:
+            tmpl = self._get_template_by_id(w.template_id)
+            if tmpl is None:
                 return False
+
+            hit = self.matcher.find_best(
+                tmpl,
+                region_override=w.region if w.region.is_valid() else None,
+            )
+
+            if not hit:
+                self._emit(
+                    "LOG",
+                    f"Stale watcher detection discarded: {w.name}",
+                    watcher_id=w.id,
+                )
+                return False
+
+            if self._stop.is_set() or self._pause.is_set():
+                return False
+
+            self._emit(
+                "LOG",
+                f"Watcher revalidated: {w.name} score={hit['score']:.3f}",
+                watcher_id=w.id,
+            )
+
             cx, cy = hit["center_x"], hit["center_y"]
             ok_first = self._click(cx, cy, click_type="left", clicks=1, interval=0.0)
 
             # Then run optional handler steps (your sequence)
             if w.handler_steps:
-                ok_steps = self._run_steps(w.handler_steps, context={"mode": "watcher", "watcher_id": w.id})
+                ok_steps = self._run_steps(
+                    w.handler_steps,
+                    context={"mode": "watcher", "watcher_id": w.id},
+                    max_duration_s=0,
+                )
                 ok = ok_first and ok_steps
             else:
                 ok = ok_first
@@ -279,21 +375,36 @@ class Engine:
         self._emit("STATUS", f"Workflow finished: {wf.name} (ok={ok}, {dur}s)", workflow_id=wf.id, ok=ok, duration_s=dur)
 
     def _run_steps(self, steps: List[ActionDef], context: Dict[str, Any], max_duration_s: int = 1800) -> bool:
-        started = time.time()
+        started = time.monotonic()
+        completed = 0
+        skipped = 0
+
+        def cancelled():
+            self._emit(
+                "LOG",
+                f"Sequence result: CANCELLED | completed={completed} | skipped={skipped}",
+                **context,
+            )
+            return False
+
         for a in steps:
             if self._stop.is_set():
-                return False
+                return cancelled()
             if self._pause.is_set():
                 while self._pause.is_set() and not self._stop.is_set():
                     time.sleep(0.2)
                 if self._stop.is_set():
-                    return False
+                    return cancelled()
 
             # modal interrupts before each step
             self._handle_interrupts(hard_only=True)
 
-            if (time.time() - started) > max_duration_s:
-                self._emit("WARN", "Max duration exceeded; stopping steps.", **context)
+            if max_duration_s > 0 and (time.monotonic() - started) > max_duration_s:
+                self._emit(
+                    "WARN",
+                    f"Sequence result: TIMEOUT | completed={completed} | skipped={skipped}",
+                    **context,
+                )
                 return False
 
             if not a.enabled:
@@ -301,27 +412,56 @@ class Engine:
 
             self._emit("STEP", f"Step: {a.type}", action_id=a.id, action_type=a.type, **context)
             ok = self._run_action(a)
+
+            if self._stop.is_set():
+                return cancelled()
+
             if not ok:
                 if a.on_fail == "skip":
+                    skipped += 1
                     self._emit("WARN", f"Step failed (skip): {a.type}", action_id=a.id, **context)
                     continue
                 self._emit("ERROR", f"Step failed (stop): {a.type}", action_id=a.id, **context)
+                self._emit(
+                    "ERROR",
+                    f"Sequence result: FAILED | completed={completed} | skipped={skipped}",
+                    **context,
+                )
                 return False
+
+            completed += 1
 
             # cooperative non-blocking interrupts after step
             self._handle_interrupts(hard_only=False, budget=1)
 
+        if self._stop.is_set():
+            return cancelled()
+
+        result = "PARTIAL" if skipped else "SUCCESS"
+
+        self._emit(
+            "WARN" if skipped else "LOG",
+            f"Sequence result: {result} | completed={completed} | skipped={skipped}",
+            **context,
+        )
+
         return True
 
     def _run_action(self, a: ActionDef) -> bool:
-        t0 = time.time()
+        t0 = time.monotonic()
         retries = max(0, int(a.max_retries))
         timeout = max(0.1, float(a.timeout_s))
+
+        if a.type == "wait_template":
+            return self._wait_template(
+                a.params.get("template_id", ""),
+                timeout_s=max(0.0, float(a.timeout_s)),
+            )
 
         for attempt in range(retries + 1):
             if self._stop.is_set() or self._pause.is_set():
                 return False
-            if time.time() - t0 > timeout:
+            if time.monotonic() - t0 > timeout:
                 return False
 
             try:
@@ -333,14 +473,13 @@ class Engine:
                 # IMPORTANT: wait_template does NOT need input lock (so other watchers can click while waiting)
                 needs_input = a.type in ("click_template", "type_text", "press_key")
                 if needs_input:
-                    if not self._lock_input.acquire(timeout=3.0):
+                    remaining = timeout - (time.monotonic() - t0)
+                    if remaining <= 0:
+                        return False
+                    if not self._lock_input.acquire(timeout=min(3.0, remaining)):
                         continue
 
                 try:
-                    if a.type == "wait_template":
-                        tmpl_id = a.params.get("template_id", "")
-                        return self._wait_template(tmpl_id, timeout_s=timeout)
-
                     if a.type == "click_template":
                         tmpl_id = a.params.get("template_id", "")
                         click_type = a.params.get("click", "left")
@@ -350,21 +489,29 @@ class Engine:
                         ok = self._click_template(tmpl_id, click_type=click_type, clicks=clicks, interval=interval)
                         if ok:
                             time.sleep(max(0.0, post_delay))
-                        return ok
+                            return True
 
-                    if a.type == "type_text":
+                        self._emit(
+                            "WARN",
+                            f"Click template failed (attempt {attempt+1}/{retries+1})",
+                            action_id=a.id,
+                        )
+
+
+                    elif a.type == "type_text":
                         text = str(a.params.get("text", ""))
                         interval = float(a.params.get("interval", 0.02))
                         self._type(text, interval=interval)
                         return True
 
-                    if a.type == "press_key":
+                    elif a.type == "press_key":
                         key = str(a.params.get("key", "enter"))
                         self._press_key(key)
                         return True
 
-                    self._emit("WARN", f"Unknown action type: {a.type}", action_id=a.id)
-                    return False
+                    elif a.type != "click_template":
+                        self._emit("WARN", f"Unknown action type: {a.type}", action_id=a.id)
+                        return False
 
                 finally:
                     if needs_input:
@@ -372,7 +519,13 @@ class Engine:
 
             except Exception as e:
                 self._emit("WARN", f"Action error (attempt {attempt+1}): {e}", action_id=a.id, trace=traceback.format_exc())
-                time.sleep(0.2)
+
+            if attempt < retries:
+                remaining = timeout - (time.monotonic() - t0)
+                if remaining <= 0:
+                    break
+                if self._stop.wait(min(0.2, remaining)):
+                    return False
 
         return False
 
@@ -393,27 +546,68 @@ class Engine:
         tmpl = self._get_template_by_id(template_id)
         if tmpl is None:
             return False
-        t0 = time.time()
-        while time.time() - t0 <= timeout_s:
-            if self._stop.is_set() or self._pause.is_set():
+
+        unlimited = timeout_s == 0
+        deadline = None if unlimited else time.monotonic() + timeout_s
+
+        self._emit(
+            "LOG",
+            f"Waiting for template: {tmpl.name} | "
+            f"timeout={'unlimited' if unlimited else str(timeout_s) + 's'}"
+        )
+
+        while not self._stop.is_set():
+
+            if self._pause.is_set():
+                paused_at = time.monotonic()
+
+                while self._pause.is_set():
+                    if self._stop.wait(0.1):
+                        return False
+
+                if deadline is not None:
+                    deadline += time.monotonic() - paused_at
+
+                continue
+
+            if deadline is not None and time.monotonic() >= deadline:
+                self._emit("WARN", f"Wait timeout: {tmpl.name}")
                 return False
 
-            # While waiting, keep handling other watchers
-            self._handle_interrupts(hard_only=True)
-            self._handle_interrupts(hard_only=False, budget=1)
+            self._handle_interrupts(hard_only=True, simple_only=self._handling_watcher)
+            self._handle_interrupts(hard_only=False, budget=1, simple_only=self._handling_watcher)
+
+            if self._stop.is_set():
+                return False
+
+            if self._pause.is_set():
+                continue
 
             hit = self.matcher.find_best(tmpl)
+
+            if self._stop.is_set():
+                return False
+
+            if self._pause.is_set():
+                continue
+
             if hit:
-                self._emit("LOG", f"Wait found template: {tmpl.name} score={hit['score']:.3f}")
+                self._emit(
+                    "LOG",
+                    f"Wait found template: {tmpl.name} score={hit['score']:.3f}"
+                )
                 return True
-            time.sleep(0.15)
+
+            if self._stop.wait(0.15):
+                return False
+
         return False
 
     def _click_template(self, template_id: str, click_type="left", clicks=1, interval=0.0) -> bool:
         tmpl = self._get_template_by_id(template_id)
         if tmpl is None:
             return False
-        hit = self.matcher.find_best(tmpl)
+        hit = self.matcher.find_best(tmpl, debug=True)
         if not hit:
             self._emit("LOG", f"Template not found: {tmpl.name}")
             return False
