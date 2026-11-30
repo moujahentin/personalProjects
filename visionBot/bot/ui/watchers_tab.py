@@ -91,6 +91,12 @@ class WatchersTab:
     def refresh(self):
         p = self.get_project()
         selected = self.lb.curselection()
+        old_ids = getattr(self, "_visible_parent_ids", [])
+        selected_id = (
+            old_ids[selected[0]]
+            if selected and selected[0] < len(old_ids)
+            else None
+        )
         scroll = self.lb.yview()
         self.lb.delete(0, tk.END)
         for w in p.watchers:
@@ -99,12 +105,20 @@ class WatchersTab:
         self.cb_template["values"] = [t.name for t in p.templates]
         self.step_editor.refresh_templates()
 
-        if selected and selected[0] < self.lb.size():
-            self.lb.selection_set(selected[0])
-            self.lb.activate(selected[0])
+        self._visible_parent_ids = [item.id for item in p.watchers]
+
+        if selected_id is not None and selected_id in self._visible_parent_ids:
+            index = self._visible_parent_ids.index(selected_id)
+            self.lb.selection_set(index)
+            self.lb.activate(index)
 
         if scroll:
             self.lb.yview_moveto(scroll[0])
+
+        if not self.lb.curselection():
+            self.steps_lb.delete(0, tk.END)
+            self._visible_step_ids = []
+            self._on_select_step()
 
 
     def _selected_watcher(self) -> Optional[WatcherDef]:
@@ -141,6 +155,8 @@ class WatchersTab:
         self.v_max_attempts.set(int(w.max_attempts))
         self.v_rx.set(w.region.x); self.v_ry.set(w.region.y); self.v_rw.set(w.region.w); self.v_rh.set(w.region.h)
 
+        self.steps_lb.selection_clear(0, tk.END)
+        self._visible_step_ids = []
         self._refresh_steps()
         self.step_editor.refresh_templates()
 
@@ -184,20 +200,33 @@ class WatchersTab:
     def _refresh_steps(self):
         w = self._selected_watcher()
         selected = self.steps_lb.curselection()
+        old_ids = getattr(self, "_visible_step_ids", [])
+        selected_id = (
+            old_ids[selected[0]]
+            if selected and selected[0] < len(old_ids)
+            else None
+        )
         scroll = self.steps_lb.yview()
         self.steps_lb.delete(0, tk.END)
         if not w:
+            self._visible_step_ids = []
+            self._on_select_step()
             return
         for a in w.handler_steps:
             flag = "✅" if a.enabled else "⬜"
             self.steps_lb.insert(tk.END, f"{flag} {a.type} (on_fail={a.on_fail})")
 
-        if selected and selected[0] < self.steps_lb.size():
-            self.steps_lb.selection_set(selected[0])
-            self.steps_lb.activate(selected[0])
+        owner = self._selected_watcher()
+        self._visible_step_ids = [a.id for a in owner.handler_steps] if owner else []
+
+        if selected_id is not None and selected_id in self._visible_step_ids:
+            index = self._visible_step_ids.index(selected_id)
+            self.steps_lb.selection_set(index)
+            self.steps_lb.activate(index)
 
         if scroll:
             self.steps_lb.yview_moveto(scroll[0])
+        self._on_select_step()
 
 
     def _selected_step(self) -> Optional[ActionDef]:
