@@ -376,20 +376,35 @@ class Engine:
 
     def _run_steps(self, steps: List[ActionDef], context: Dict[str, Any], max_duration_s: int = 1800) -> bool:
         started = time.monotonic()
+        completed = 0
+        skipped = 0
+
+        def cancelled():
+            self._emit(
+                "LOG",
+                f"Sequence result: CANCELLED | completed={completed} | skipped={skipped}",
+                **context,
+            )
+            return False
+
         for a in steps:
             if self._stop.is_set():
-                return False
+                return cancelled()
             if self._pause.is_set():
                 while self._pause.is_set() and not self._stop.is_set():
                     time.sleep(0.2)
                 if self._stop.is_set():
-                    return False
+                    return cancelled()
 
             # modal interrupts before each step
             self._handle_interrupts(hard_only=True)
 
             if max_duration_s > 0 and (time.monotonic() - started) > max_duration_s:
-                self._emit("WARN", "Max duration exceeded; stopping steps.", **context)
+                self._emit(
+                    "WARN",
+                    f"Sequence result: TIMEOUT | completed={completed} | skipped={skipped}",
+                    **context,
+                )
                 return False
 
             if not a.enabled:
@@ -397,15 +412,38 @@ class Engine:
 
             self._emit("STEP", f"Step: {a.type}", action_id=a.id, action_type=a.type, **context)
             ok = self._run_action(a)
+
+            if self._stop.is_set():
+                return cancelled()
+
             if not ok:
                 if a.on_fail == "skip":
+                    skipped += 1
                     self._emit("WARN", f"Step failed (skip): {a.type}", action_id=a.id, **context)
                     continue
                 self._emit("ERROR", f"Step failed (stop): {a.type}", action_id=a.id, **context)
+                self._emit(
+                    "ERROR",
+                    f"Sequence result: FAILED | completed={completed} | skipped={skipped}",
+                    **context,
+                )
                 return False
+
+            completed += 1
 
             # cooperative non-blocking interrupts after step
             self._handle_interrupts(hard_only=False, budget=1)
+
+        if self._stop.is_set():
+            return cancelled()
+
+        result = "PARTIAL" if skipped else "SUCCESS"
+
+        self._emit(
+            "WARN" if skipped else "LOG",
+            f"Sequence result: {result} | completed={completed} | skipped={skipped}",
+            **context,
+        )
 
         return True
 
