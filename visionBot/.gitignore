@@ -1,0 +1,20 @@
+# Python virtual environments
+.venv/
+venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Test caches
+.pytest_cache/
+.coverage
+
+# Nested accidental clone
+/VisionHelperBot/
+
+# Runtime logs
+*.log
+
+# Local environment
+.env

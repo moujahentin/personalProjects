@@ -72,11 +72,21 @@ class WorkflowsTab:
 
     def refresh(self):
         p = self.get_project()
+        selected = self.lb.curselection()
+        scroll = self.lb.yview()
         self.lb.delete(0, tk.END)
         for wf in p.workflows:
             flag = "✅" if wf.enabled else "⬜"
             self.lb.insert(tk.END, f"{flag} {wf.name} @ {wf.daily_time}")
         self.step_editor.refresh_templates()
+
+        if selected and selected[0] < self.lb.size():
+            self.lb.selection_set(selected[0])
+            self.lb.activate(selected[0])
+
+        if scroll:
+            self.lb.yview_moveto(scroll[0])
+
 
     def _selected_workflow(self) -> Optional[WorkflowDef]:
         p = self.get_project()
@@ -138,6 +148,8 @@ class WorkflowsTab:
     # steps
     def _refresh_steps(self):
         wf = self._selected_workflow()
+        selected = self.steps_lb.curselection()
+        scroll = self.steps_lb.yview()
         self.steps_lb.delete(0, tk.END)
         if not wf:
             return
@@ -145,6 +157,14 @@ class WorkflowsTab:
             flag = "✅" if a.enabled else "⬜"
             self.steps_lb.insert(tk.END, f"{flag} {a.type} (on_fail={a.on_fail})")
         self.step_editor.refresh_templates()
+
+        if selected and selected[0] < self.steps_lb.size():
+            self.steps_lb.selection_set(selected[0])
+            self.steps_lb.activate(selected[0])
+
+        if scroll:
+            self.steps_lb.yview_moveto(scroll[0])
+
 
     def _selected_step(self) -> Optional[ActionDef]:
         wf = self._selected_workflow()
@@ -202,7 +222,11 @@ class WorkflowsTab:
             return
         wf.steps[i], wf.steps[j] = wf.steps[j], wf.steps[i]
         self._refresh_steps()
+        self.steps_lb.selection_clear(0, tk.END)
         self.steps_lb.selection_set(j)
+        self.steps_lb.activate(j)
+        self.steps_lb.see(j)
+        self._on_select_step()
         self.on_changed()
 
     def _dup_step(self):

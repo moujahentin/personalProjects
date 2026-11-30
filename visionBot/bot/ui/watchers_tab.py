@@ -90,12 +90,22 @@ class WatchersTab:
 
     def refresh(self):
         p = self.get_project()
+        selected = self.lb.curselection()
+        scroll = self.lb.yview()
         self.lb.delete(0, tk.END)
         for w in p.watchers:
             flag = "✅" if w.enabled else "⬜"
             self.lb.insert(tk.END, f"{flag} {w.name} ({w.popup_type})")
         self.cb_template["values"] = [t.name for t in p.templates]
         self.step_editor.refresh_templates()
+
+        if selected and selected[0] < self.lb.size():
+            self.lb.selection_set(selected[0])
+            self.lb.activate(selected[0])
+
+        if scroll:
+            self.lb.yview_moveto(scroll[0])
+
 
     def _selected_watcher(self) -> Optional[WatcherDef]:
         p = self.get_project()
@@ -173,12 +183,22 @@ class WatchersTab:
     # handler steps list
     def _refresh_steps(self):
         w = self._selected_watcher()
+        selected = self.steps_lb.curselection()
+        scroll = self.steps_lb.yview()
         self.steps_lb.delete(0, tk.END)
         if not w:
             return
         for a in w.handler_steps:
             flag = "✅" if a.enabled else "⬜"
             self.steps_lb.insert(tk.END, f"{flag} {a.type} (on_fail={a.on_fail})")
+
+        if selected and selected[0] < self.steps_lb.size():
+            self.steps_lb.selection_set(selected[0])
+            self.steps_lb.activate(selected[0])
+
+        if scroll:
+            self.steps_lb.yview_moveto(scroll[0])
+
 
     def _selected_step(self) -> Optional[ActionDef]:
         w = self._selected_watcher()
@@ -230,7 +250,11 @@ class WatchersTab:
             return
         w.handler_steps[i], w.handler_steps[j] = w.handler_steps[j], w.handler_steps[i]
         self._refresh_steps()
+        self.steps_lb.selection_clear(0, tk.END)
         self.steps_lb.selection_set(j)
+        self.steps_lb.activate(j)
+        self.steps_lb.see(j)
+        self._on_select_step()
         self.on_changed()
 
     def _dup_step(self):
