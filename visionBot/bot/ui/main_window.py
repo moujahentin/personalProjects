@@ -13,8 +13,8 @@ from .watchers_tab import WatchersTab
 from .runner_tab import RunnerTab
 from .settings_tab import SettingsTab
 
-APP_TITLE = "Vision Helper Bot v2"
-APP_VERSION = "2.0"
+APP_TITLE = "Vision Helper Bot"
+APP_VERSION = "2.1.0"
 
 class MainWindow(tk.Tk):
     def __init__(self):
