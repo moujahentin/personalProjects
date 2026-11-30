@@ -50,12 +50,36 @@ class Engine:
     def start(self):
         if pyautogui is None:
             raise RuntimeError("Missing pyautogui. Install: pyautogui")
-        if self._engine_thread and self._engine_thread.is_alive():
+
+        threads = (self._engine_thread, self._watcher_thread)
+
+        if any(t is not None and t.is_alive() for t in threads):
+            self._emit("WARN", "Engine already running or stopping.")
             return
+
+        with self._watchers_guard:
+            self._watchers_pending.clear()
+            self._watcher_attempts.clear()
+            self._watcher_last_fire.clear()
+
+        self._interrupt_q = queue.Queue()
+        self._handling_watcher = False
+
         self._stop.clear()
         self._pause.clear()
-        self._engine_thread = threading.Thread(target=self._engine_loop, daemon=True)
-        self._watcher_thread = threading.Thread(target=self._watcher_loop, daemon=True)
+
+        self._engine_thread = threading.Thread(
+            target=self._engine_loop,
+            name="VisionBot-Runner",
+            daemon=True,
+        )
+
+        self._watcher_thread = threading.Thread(
+            target=self._watcher_loop,
+            name="VisionBot-Watchers",
+            daemon=True,
+        )
+
         self._engine_thread.start()
         self._watcher_thread.start()
         self._emit("STATUS", "Engine started")
@@ -74,7 +98,23 @@ class Engine:
         self._emit("STATUS", "Running")
 
     def is_running(self) -> bool:
-        return self._engine_thread is not None and self._engine_thread.is_alive()
+        return any(
+            t is not None and t.is_alive()
+            for t in (self._engine_thread, self._watcher_thread)
+        )
+
+    def wait_stopped(self, timeout: float = 5.0) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout)
+
+        for thread in (self._engine_thread, self._watcher_thread):
+            if thread is None or thread is threading.current_thread():
+                continue
+
+            if thread.is_alive():
+                remaining = max(0.0, deadline - time.monotonic())
+                thread.join(timeout=remaining)
+
+        return not self.is_running()
 
     # ---------------- Watchers ----------------
     def _watcher_loop(self):

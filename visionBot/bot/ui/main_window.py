@@ -35,6 +35,8 @@ class MainWindow(tk.Tk):
         self.after(120, self._poll_events)
 
         self.bind("<Escape>", lambda e: self._on_stop())
+        self._closing = False
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _build_ui(self):
         top = ttk.Frame(self, padding=8); top.pack(fill="x")
@@ -92,6 +94,13 @@ class MainWindow(tk.Tk):
         self._persist()
 
     def _on_load_project(self):
+        if self.engine.is_running():
+            messagebox.showwarning(
+                "Engine running",
+                "Stop the engine before loading another project."
+            )
+            return
+
         folder = filedialog.askdirectory(title="Select project folder")
         if not folder:
             return
@@ -106,6 +115,16 @@ class MainWindow(tk.Tk):
 
     # Engine control
     def _on_start(self):
+        if self._closing:
+            return
+
+        if self.engine.is_running():
+            if self.engine._stop.is_set():
+                self.status_var.set("Engine is still stopping.")
+            else:
+                self.status_var.set("Engine already running.")
+            return
+
         try:
             self.engine.project = self.project
             self.engine.start()
@@ -121,15 +140,50 @@ class MainWindow(tk.Tk):
 
     def _on_stop(self):
         self.engine.stop()
-        self.status_var.set("Stop requested.")
+        self.status_var.set("Stopping engine...")
+        self._check_engine_stopped(self.engine)
 
-    def _apply_settings(self):
-        was_running = self.engine.is_running()
-        if was_running:
-            self.engine.stop()
+    def _check_engine_stopped(self, engine):
+        if engine is not self.engine:
+            return
+
+        if not engine._stop.is_set():
+            return
+
+        if engine.is_running():
+            self.after(100, lambda: self._check_engine_stopped(engine))
+        else:
+            self.status_var.set("Engine stopped.")
+
+    def _apply_settings(self, poll_ms: int, mode: str):
+        if self.engine.is_running():
+            messagebox.showwarning(
+                "Engine running",
+                "Stop the engine before applying global settings."
+            )
+            return
+
+        self.project.global_poll_ms = poll_ms
+        self.project.global_screenshot_mode = mode
+
         self.engine = Engine(self.project, self.base_dir, self.event_q)
         self._persist()
         self.status_var.set("Applied global settings (engine recreated).")
+
+    def _on_close(self):
+        if self._closing:
+            return
+
+        self._closing = True
+        self.engine.stop()
+        self.status_var.set("Shutting down...")
+        self._finish_close()
+
+    def _finish_close(self):
+        if self.engine.is_running():
+            self.after(100, self._finish_close)
+        else:
+            self.destroy()
 
     # Events
     def _poll_events(self):
